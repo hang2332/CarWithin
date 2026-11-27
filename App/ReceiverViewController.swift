@@ -9,7 +9,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import Security
 
-final class ReceiverViewController: UIViewController, CLLocationManagerDelegate, UIDocumentPickerDelegate {
+final class ReceiverViewController: UIViewController, CLLocationManagerDelegate {
     private let receiver = NativeReceiver()
     private let antBMS = ANTBMSController()
     private let bluetooth = BLEBootstrap()
@@ -78,6 +78,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate,
     private var canDetectWiFiName: Bool { (Bundle.main.object(forInfoDictionaryKey: "TDSWiFiNameDetection") as? String) == "YES" }
     /// The settings sheet while it is shown.
     private weak var settingsNavigation: UINavigationController?
+    private weak var testIdentityPicker: UIDocumentPickerViewController?
     private let transportProbeButton = UIButton(type: .system)
     private let orientationControl = ChoiceMenu(items: [CWL("横屏"), CWL("竖屏")])
     private let wifiPathMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
@@ -3203,20 +3204,21 @@ extension ReceiverViewController {
                 }
                 let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
                 picker.delegate = self
+                self.testIdentityPicker = picker
                 (self.settingsNavigation ?? self).present(picker, animated: true)
             }
         ])
     }
 
-    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        guard !running, !waitingForNetwork, let folder = urls.first else { return }
+    private func loadTestIdentity(from folder: URL) {
+        guard !running, !waitingForNetwork else { return }
         let scoped = folder.startAccessingSecurityScopedResource()
         defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
         do {
             identity = try AccessoryIdentityStore.loadFromDirectory(folder)
             startButton.isEnabled = true
             statusLabel.text = CWL("可以开始连接")
-            (settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+            reloadVisibleSettings()
             alert(CWL("MFi 身份"), CWL("测试身份已载入，仅在本次 App 运行期间有效。"))
         } catch {
             log("Test identity load failed \(ReceiverConfiguration.ConnectionDiagnostics.error(error))")
@@ -3288,6 +3290,16 @@ extension ReceiverViewController {
 extension ReceiverViewController: UIDocumentPickerDelegate {
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard let url = urls.first, !running else { return }
+        if controller === testIdentityPicker {
+            testIdentityPicker = nil
+            let load = { [weak self] in self?.loadTestIdentity(from: url) }
+            if controller.presentingViewController != nil {
+                controller.dismiss(animated: true) { load() }
+            } else {
+                DispatchQueue.main.async { load() }
+            }
+            return
+        }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 512 * 1024,
