@@ -1634,7 +1634,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             let enabled = experiments.map(\.rawValue).sorted().joined(separator: ",")
             let wifiDetection = canDetectWiFiName ? "enabled" : "disabled"
             let locationStatus = locationManager.authorizationStatus.rawValue
-            log(diagnostics.line("startup os=\(operatingSystem.operatingSystemVersionString) output=\(outputMode.selectedTitle) target=\(address):\(config.port) experiments=\(enabled.isEmpty ? "none" : enabled) wifiNameDetection=\(wifiDetection) locationStatus=\(locationStatus)"))
+            log(diagnostics.line("startup os=\(operatingSystem.operatingSystemVersionString) output=\(outputMode.title) target=\(address):\(config.port) experiments=\(enabled.isEmpty ? "none" : enabled) wifiNameDetection=\(wifiDetection) locationStatus=\(locationStatus)"))
             log(diagnostics.line("interfaces at startup \(ReceiverConfiguration.interfaceDiagnostics())"))
             receiver.onListening = { [weak self] port in
                 guard let self, self.running, self.localStartupID == startupID else { return }
@@ -3292,11 +3292,11 @@ extension ReceiverViewController: UIDocumentPickerDelegate {
         guard let url = urls.first, !running else { return }
         if controller === testIdentityPicker {
             testIdentityPicker = nil
-            let load = { [weak self] in self?.loadTestIdentity(from: url) }
+            let load: () -> Void = { [weak self] in self?.loadTestIdentity(from: url) }
             if controller.presentingViewController != nil {
-                controller.dismiss(animated: true) { load() }
+                controller.dismiss(animated: true, completion: load)
             } else {
-                DispatchQueue.main.async { load() }
+                DispatchQueue.main.async(execute: load)
             }
             return
         }
