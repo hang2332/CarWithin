@@ -25,6 +25,16 @@ enum AccessoryIdentityStore {
               let keyURL = Bundle.main.url(forResource: "private", withExtension: "x963") else {
             throw StoreError.identityMissing
         }
+        return try readIdentity(chainURL: chainURL, leafURL: leafURL, keyURL: keyURL)
+    }
+
+    static func loadFromDirectory(_ directory: URL) throws -> AccessoryIdentity {
+        try readIdentity(chainURL: directory.appendingPathComponent("certificate.p7b"),
+                         leafURL: directory.appendingPathComponent("leaf.cer"),
+                         keyURL: directory.appendingPathComponent("private.x963"))
+    }
+
+    private static func readIdentity(chainURL: URL, leafURL: URL, keyURL: URL) throws -> AccessoryIdentity {
         let chain = try readBounded(chainURL)
         let leaf = try readBounded(leafURL)
         var keyData = try readBounded(keyURL)

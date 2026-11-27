@@ -50,4 +50,21 @@ public enum AccessoryMessages {
         fields += [IAP2Parameter(id: 2, value: portBytes), string(3, deviceID), string(4, ""), string(5, "509.11")]
         return IAP2Message(id: 0x4301, parameters: fields)
     }
+
+    /// Describe CarPlay TLVs without exposing string values, raw frames or credential lengths.
+    public static func sessionParameterLayout(_ message: IAP2Message) -> String {
+        guard message.id == 0x4300 || message.id == 0x4301 else { return "" }
+        return message.parameters.map { field in
+            let id = String(format: "0x%04X", field.id)
+            let wireless = message.id == 0x4301 && field.id == 1
+            guard message.id == 0x4300 || field.id <= 1 else { return "\(id):\(field.value.count)B" }
+            guard let nested = try? IAP2Parameter.parse(field.value) else { return "\(id){malformed}" }
+            let layout = nested.map { value in
+                let child = String(format: "0x%04X", value.id)
+                if wireless && value.id <= 1 { return "\(child):redacted" }
+                return "\(child):\(value.value.count)B"
+            }.joined(separator: ",")
+            return "\(id){\(layout)}"
+        }.joined(separator: " ")
+    }
 }

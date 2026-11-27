@@ -7,12 +7,22 @@ import Darwin
 final class CarPlayControlBrowser {
     private var browser: NWBrowser?
     var onLog: ((String) -> Void)?
-    func start() {
+    func start(diagnostics: ReceiverConfiguration.ConnectionDiagnostics? = nil) {
         stop()
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_carplay-ctrl._tcp", domain: nil), using: .tcp)
         self.browser = browser
-        browser.stateUpdateHandler = { [weak self] state in
-            if case .failed(let error) = state { self?.onLog?(CWL("CarPlay 控制服务发现失败：{1}", [String(describing: error.localizedDescription)])) }
+        if let diagnostics { onLog?(diagnostics.line("bonjour _carplay-ctrl._tcp browse requested")) }
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
+            guard let self, let browser, self.browser === browser else { return }
+            if case .failed(let error) = state { self.onLog?(CWL("CarPlay 控制服务发现失败：{1}", [String(describing: error.localizedDescription)])) }
+            if let diagnostics {
+                switch state {
+                case .ready: self.onLog?(diagnostics.line("bonjour CarPlay control browse ready"))
+                case .waiting(let error), .failed(let error):
+                    self.onLog?(diagnostics.line("bonjour CarPlay control browse \(ReceiverConfiguration.ConnectionDiagnostics.error(error))"))
+                default: break
+                }
+            }
         }
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             self?.onLog?(CWL("发现 {1} 个 CarPlay 控制服务", [String(describing: results.count)]))

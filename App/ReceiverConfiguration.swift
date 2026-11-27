@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Network
 import Security
 
 struct ReceiverConfiguration {
@@ -14,6 +15,7 @@ struct ReceiverConfiguration {
     var maxFPS = 60
     var videoCodec: VideoCodec = .h264
     var wifiChannel: UInt8 = 36
+    var connectionDiagnostics: ConnectionDiagnostics?
     var audioEnabled = true
     var browserAudio = false
     var airPlayStreamID: UUID?
@@ -48,6 +50,42 @@ struct ReceiverConfiguration {
     /// Square PNG (≤ 192 px) for the car button on the CarPlay home screen; nil hides it.
     var oemIconPNG: Data?
     var oemIconLabel = "CarWithin"
+
+    struct ConnectionDiagnostics {
+        enum Experiment: String, CaseIterable {
+            case omitWiFi, loopback, waitForBonjour
+            var defaultsKey: String { "ios16CarPlayExperiment.\(rawValue)" }
+            var title: String {
+                switch self {
+                case .omitWiFi: return CWL("省略 Wi-Fi 参数组")
+                case .loopback: return CWL("使用环回地址 127.0.0.1")
+                case .waitForBonjour: return CWL("等待 AirPlay Bonjour 注册")
+                }
+            }
+        }
+
+        let experiments: Set<Experiment>
+        private let start = DispatchTime.now().uptimeNanoseconds
+        private let id = UUID().uuidString.prefix(8)
+
+        func line(_ event: String) -> String {
+            let elapsed = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+            return "[CP \(id) +\(elapsed)ms] \(event)"
+        }
+
+        static func error(_ error: Error) -> String {
+            if let networkError = error as? NWError {
+                switch networkError {
+                case .posix(let code): return "posix \(code.rawValue) (\(code))"
+                case .dns(let code): return "dns \(code)"
+                case .tls(let status): return "tls \(status)"
+                @unknown default: break
+                }
+            }
+            let system = error as NSError
+            return "\(system.domain) \(system.code)"
+        }
+    }
 
     /// Choices for "CarPlay 图标大小", as declared screen widths (OpenXPlay offers the same four).
     static let iconSizes: [(title: String, widthMM: Int)] = [(CWL("大"), 125), (CWL("默认"), 200), (CWL("较小"), 250), (CWL("最小"), 300)]
@@ -95,6 +133,28 @@ struct ReceiverConfiguration {
 
     static func wifiIPv4Address() -> String? {
         localIPv4Addresses(interface: "en0").first
+    }
+
+    static func interfaceDiagnostics() -> String {
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0 else { return "getifaddrs errno=\(errno)" }
+        defer { freeifaddrs(first) }
+        var entries: [String] = []
+        var current = first
+        while let entry = current {
+            let item = entry.pointee
+            current = item.ifa_next
+            guard let address = item.ifa_addr else { continue }
+            let family = address.pointee.sa_family
+            guard family == UInt8(AF_INET) || family == UInt8(AF_INET6) else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let result = getnameinfo(address, socklen_t(address.pointee.sa_len), &host,
+                                     socklen_t(host.count), nil, 0, NI_NUMERICHOST)
+            let name = String(cString: item.ifa_name)
+            let ip = result == 0 ? String(cString: host) : "getnameinfo=\(result)"
+            entries.append("\(name)[\(if_nametoindex(item.ifa_name))]=\(ip)(flags=0x\(String(item.ifa_flags, radix: 16)))")
+        }
+        return entries.isEmpty ? "no IPv4/IPv6 interfaces" : entries.sorted().joined(separator: " ")
     }
 
     static func localIPv4Addresses(interface: String? = nil) -> [String] {

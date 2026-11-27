@@ -18075,6 +18075,159 @@
           }
         }
       }
+    },
+    "省略 Wi-Fi 参数组": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Omit Wi-Fi Parameters"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "省略 Wi-Fi 参数组"
+          }
+        }
+      }
+    },
+    "使用环回地址 127.0.0.1": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use Loopback Address 127.0.0.1"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用环回地址 127.0.0.1"
+          }
+        }
+      }
+    },
+    "等待 AirPlay Bonjour 注册": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wait for AirPlay Bonjour Registration"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待 AirPlay Bonjour 注册"
+          }
+        }
+      }
+    },
+    "iOS 16 兼容性测试": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 16 Compatibility Tests"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 16 兼容性测试"
+          }
+        }
+      }
+    },
+    "仅用于本机 CarPlay 的浏览器输出模式。建议先全部关闭建立对照，再逐项启用。下次启动时生效。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Applies to Browser output in On-Device CarPlay. Run once with every switch off, then enable one at a time. Changes apply on the next start."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅用于本机 CarPlay 的浏览器输出模式。建议先全部关闭建立对照，再逐项启用。下次启动时生效。"
+          }
+        }
+      }
+    },
+    "临时载入本机测试身份": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load Temporary Test Identity"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "临时载入本机测试身份"
+          }
+        }
+      }
+    },
+    "请先停止 CarPlay。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop CarPlay first."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先停止 CarPlay。"
+          }
+        }
+      }
+    },
+    "测试身份已载入，仅在本次 App 运行期间有效。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The test identity is available until the app exits."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "测试身份已载入，仅在本次 App 运行期间有效。"
+          }
+        }
+      }
+    },
+    "无法载入测试身份。请选择包含 certificate.p7b、leaf.cer 和 private.x963 的本机文件夹。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not load the test identity. Select a local folder containing certificate.p7b, leaf.cer, and private.x963."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法载入测试身份。请选择包含 certificate.p7b、leaf.cer 和 private.x963 的本机文件夹。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

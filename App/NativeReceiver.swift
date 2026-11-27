@@ -3,7 +3,7 @@ import Network
 import CoreGraphics
 
 /// All listener/session state is confined to queue. UI callbacks are always main-thread.
-final class NativeReceiver {
+final class NativeReceiver: NSObject, NetServiceDelegate {
     private let queue = DispatchQueue(label: "TDSCarKit.receiver")
     private var listener: NWListener?
     private var connections: [UUID: NWConnection] = [:]
@@ -77,6 +77,10 @@ final class NativeReceiver {
     var onCarUIRequested: (() -> Void)?
     // NetService must be published/stopped on a thread with a run loop (main).
     private var discoveryService: NetService?
+    private var discoveryDiagnostics: ReceiverConfiguration.ConnectionDiagnostics?
+    // Listener queue only. Both registration and the timeout consume the same pending callback.
+    private var airPlayRegistered = false
+    private var pendingBonjourStart: (() -> Void)?
     var onLog: ((String) -> Void)?
     var onListening: ((UInt16) -> Void)?
     var onControlConnected: (() -> Void)?
@@ -207,6 +211,12 @@ final class NativeReceiver {
     }
     private func listen(configuration: ReceiverConfiguration, identity: AccessoryIdentity, port: UInt16?, onReady: ((UInt16) -> Void)?) {
         let generation = self.generation
+        let diagnostics = configuration.connectionDiagnostics
+        airPlayRegistered = false
+        pendingBonjourStart = nil
+        if let diagnostics {
+            log(diagnostics.line("tcp bind requestedPort=\(port.map { String($0) } ?? "automatic") address=wildcard"))
+        }
         do {
             let candidate = try NWListener(using: .tcp, on: port.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any)
             if let airPlayIdentity {
@@ -216,7 +226,22 @@ final class NativeReceiver {
                     "flags": "0x4", "model": "TDSCarKit1,1", "srcvers": "509.11", "protovers": "1.1",
                     "pi": airPlayIdentity.identifier, "pk": airPlayIdentity.signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()]
                 candidate.service = NWListener.Service(name: configuration.name, type: "_airplay._tcp", txtRecord: NWTXTRecord(txt))
-                candidate.serviceRegistrationUpdateHandler = { [weak self] change in self?.log(CWL("Bonjour 注册状态：{1}", [String(describing: change)])) }
+                if let diagnostics { log(diagnostics.line("bonjour _airplay._tcp registration requested with listener start")) }
+                candidate.serviceRegistrationUpdateHandler = { [weak self, weak candidate] change in
+                    guard let self, let candidate, self.generation == generation, self.listener === candidate else { return }
+                    self.log(CWL("Bonjour 注册状态：{1}", [String(describing: change)]))
+                    switch change {
+                    case .add(let endpoint):
+                        self.airPlayRegistered = true
+                        if let diagnostics { self.log(diagnostics.line("bonjour airplay added endpoint=\(endpoint)")) }
+                        self.releaseBonjourStart()
+                    case .remove(let endpoint):
+                        self.airPlayRegistered = false
+                        if let diagnostics { self.log(diagnostics.line("bonjour airplay removed endpoint=\(endpoint)")) }
+                    @unknown default:
+                        break
+                    }
+                }
             }
             listener = candidate
             candidate.stateUpdateHandler = { [weak self, weak candidate] state in
@@ -225,7 +250,10 @@ final class NativeReceiver {
                 case .ready:
                     guard let actualPort = candidate.port?.rawValue else { self.fail(CWL("监听器未获得端口")); return }
                     self.log(CWL("原生 RTSP 监听器已在端口 {1} 就绪", [String(describing: actualPort)]))
+                    if let diagnostics { self.log(diagnostics.line("tcp listener ready port=\(actualPort) airplayRegistered=\(self.airPlayRegistered)")) }
                     let advertiseDiscovery = self.airPlayIdentity != nil
+                    let waitForBonjour = diagnostics?.experiments.contains(.waitForBonjour) == true
+                        && advertiseDiscovery && !self.airPlayRegistered
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
                         if advertiseDiscovery {
@@ -233,12 +261,32 @@ final class NativeReceiver {
                                 name: configuration.name, port: Int32(actualPort))
                             service.setTXTRecord(NetService.data(fromTXTRecord: [
                                 "app": Data("TDSCarKit".utf8), "deviceid": Data(configuration.deviceID.utf8)]))
-                            self.discoveryService?.stop(); self.discoveryService = service; service.publish()
+                            self.discoveryService?.stop()
+                            self.discoveryService = service
+                            self.discoveryDiagnostics = diagnostics
+                            if let diagnostics {
+                                service.delegate = self
+                                self.onLog?(diagnostics.line("bonjour \(ReceiverConfiguration.discoveryType) publish requested port=\(actualPort)"))
+                            }
+                            service.publish()
                             self.onLog?(CWL("正在通过 {1} 发布 {2}", [String(describing: ReceiverConfiguration.discoveryType), String(describing: configuration.name)]))
                         }
-                        onReady?(actualPort)
+                        if !waitForBonjour { onReady?(actualPort) }
                     }
+                    if let diagnostics, waitForBonjour {
+                        self.log(diagnostics.line("bonjour gate waiting for airplay add (5s)"))
+                        self.pendingBonjourStart = { DispatchQueue.main.async { onReady?(actualPort) } }
+                        self.queue.asyncAfter(deadline: .now() + 5) { [weak self, weak candidate] in
+                            guard let self, let candidate, self.generation == generation, self.listener === candidate,
+                                  self.pendingBonjourStart != nil else { return }
+                            self.log(diagnostics.line("bonjour gate timeout, proceeding without airplay add"))
+                            self.releaseBonjourStart()
+                        }
+                    }
+                case .waiting(let error):
+                    if let diagnostics { self.log(diagnostics.line("tcp listener waiting \(ReceiverConfiguration.ConnectionDiagnostics.error(error))")) }
                 case .failed(let error):
+                    if let diagnostics { self.log(diagnostics.line("tcp listener failed \(ReceiverConfiguration.ConnectionDiagnostics.error(error))")) }
                     if port != nil, case .posix(.EADDRINUSE) = error {
                         self.log(CWL("端口 {1} 已被占用，正在申请可用端口", [String(describing: port!)]))
                         candidate.cancel(); self.listener = nil
@@ -251,17 +299,34 @@ final class NativeReceiver {
                 guard let self, self.generation == generation, self.listener === candidate,
                       self.connections.count < 8 else { connection.cancel(); return }
                 let id = UUID(); self.connections[id] = connection
+                let connectionTag = id.uuidString.prefix(8)
                 let state = SessionState(credentials: self.airPlayIdentity)
                 self.sessions[id] = state
                 if case .hostPort(let host, _) = connection.endpoint { state.peerAddress = "\(host)" }
+                if let diagnostics { self.log(diagnostics.line("tcp incoming id=\(connectionTag) remote=\(connection.endpoint)")) }
                 connection.stateUpdateHandler = { [weak self, weak connection] update in
-                    guard let self, let connection else { return }
+                    guard let self, let connection, self.generation == generation else { return }
                     switch update {
                     case .ready:
+                        if let diagnostics {
+                            let interfaces = connection.currentPath?.availableInterfaces.map(\.name).joined(separator: ",") ?? ""
+                            let local = connection.currentPath?.localEndpoint.map { "\($0)" } ?? "unknown"
+                            self.log(diagnostics.line("tcp ready id=\(connectionTag) local=\(local) remote=\(connection.endpoint) pathInterfaces=\(interfaces)"))
+                        }
                         self.log(CWL("收到控制连接"))
                         DispatchQueue.main.async { [weak self] in self?.onControlConnected?() }
                         self.receive(connection, id: id, state: state, configuration: configuration, identity: identity)
-                    case .failed, .cancelled:
+                    case .waiting(let error):
+                        if let diagnostics {
+                            self.log(diagnostics.line("tcp waiting id=\(connectionTag) \(ReceiverConfiguration.ConnectionDiagnostics.error(error))"))
+                        }
+                    case .failed(let error):
+                        if let diagnostics {
+                            self.log(diagnostics.line("tcp failed id=\(connectionTag) \(ReceiverConfiguration.ConnectionDiagnostics.error(error))"))
+                        }
+                        state.media?.stop(); self.sessions.removeValue(forKey: id); self.connections.removeValue(forKey: id)
+                    case .cancelled:
+                        if let diagnostics { self.log(diagnostics.line("tcp cancelled id=\(connectionTag)")) }
                         state.media?.stop(); self.sessions.removeValue(forKey: id); self.connections.removeValue(forKey: id)
                     default: break
                     }
@@ -270,11 +335,29 @@ final class NativeReceiver {
             }
             candidate.start(queue: queue)
         } catch let error as NWError {
+            if let diagnostics { log(diagnostics.line("tcp listener init failed \(ReceiverConfiguration.ConnectionDiagnostics.error(error))")) }
             if port != nil, case .posix(.EADDRINUSE) = error {
                 log(CWL("端口 {1} 已被占用，正在申请可用端口", [String(describing: port!)]))
                 listen(configuration: configuration, identity: identity, port: nil, onReady: onReady)
             } else { fail(CWL("无法创建监听器：{1}", [String(describing: error.localizedDescription)])) }
         } catch { fail(CWL("无法创建监听器：{1}", [String(describing: error)])) }
+    }
+    private func releaseBonjourStart() {
+        let start = pendingBonjourStart
+        pendingBonjourStart = nil
+        start?()
+    }
+
+    func netServiceDidPublish(_ sender: NetService) {
+        guard sender === discoveryService, let discoveryDiagnostics else { return }
+        onLog?(discoveryDiagnostics.line("bonjour \(sender.type) published port=\(sender.port)"))
+    }
+
+    func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
+        guard sender === discoveryService, let discoveryDiagnostics else { return }
+        let domain = errorDict["NSNetServicesErrorDomain"]?.intValue ?? 0
+        let code = errorDict["NSNetServicesErrorCode"]?.intValue ?? 0
+        onLog?(discoveryDiagnostics.line("bonjour \(sender.type) failed domain=\(domain) code=\(code)"))
     }
     private func fail(_ message: String) {
         log(message); stopOnQueue()
@@ -361,7 +444,13 @@ final class NativeReceiver {
         (try? AnnexB.units(in: accessUnit))?.contains { codec.isRandomAccess($0) } ?? false
     }
     private func stopOnQueue() {
-        DispatchQueue.main.async { [weak self] in self?.discoveryService?.stop(); self?.discoveryService = nil }
+        DispatchQueue.main.async { [weak self] in
+            self?.discoveryService?.delegate = nil
+            self?.discoveryService?.stop()
+            self?.discoveryService = nil
+            self?.discoveryDiagnostics = nil
+        }
+        pendingBonjourStart = nil; airPlayRegistered = false
         generation = UUID(); listener?.cancel(); listener = nil
         videoOutput.stop()
         carLife.stop()
@@ -391,6 +480,7 @@ final class NativeReceiver {
         var verify: PairVerify?
         var cipher: ControlCipher?
         var media: CarPlayMediaSession?
+        var loggedFirstRTSP = false
         var peerAddress = ""
         init(credentials: AirPlayCredentials?) {
             if let credentials {
@@ -413,6 +503,10 @@ final class NativeReceiver {
                     while true {
                         let plaintext = try state.cipher?.receive(input) ?? input
                         guard let request = try state.parser.append(plaintext, maximumRequests: 1).first else { break }
+                        if !state.loggedFirstRTSP, let diagnostics = configuration.connectionDiagnostics {
+                            state.loggedFirstRTSP = true
+                            self.log(diagnostics.line("first RTSP id=\(id.uuidString.prefix(8))"))
+                        }
                         self.log(CWL("{1} {2} [{3} 字节]", [String(describing: request.method), String(describing: request.target.prefix(100)), String(describing: request.body.count)]))
                         let response = try self.respond(request, state: state, configuration: configuration, identity: identity)
                         let encoded = response.encoded(for: request)
@@ -429,7 +523,13 @@ final class NativeReceiver {
                         }
                     }
                 }
-                if complete || error != nil { connection.cancel(); self.connections.removeValue(forKey: id) }
+                if complete || error != nil {
+                    if let diagnostics = configuration.connectionDiagnostics {
+                        let result = error.map { ReceiverConfiguration.ConnectionDiagnostics.error($0) } ?? "EOF"
+                        self.log(diagnostics.line("tcp receive ended id=\(id.uuidString.prefix(8)) result=\(result) firstRTSP=\(state.loggedFirstRTSP)"))
+                    }
+                    connection.cancel(); self.connections.removeValue(forKey: id)
+                }
                 else { self.receive(connection, id: id, state: state, configuration: configuration, identity: identity) }
             } catch {
                 self.log(CWL("控制连接被拒绝：{1}", [String(describing: error)])); connection.cancel(); self.connections.removeValue(forKey: id)

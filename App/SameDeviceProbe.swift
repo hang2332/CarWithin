@@ -18,6 +18,8 @@ final class SameDeviceProbe {
     private var messageBytes = Data()
     private var requested = false
     private var controlConnected = false
+    private var sessionRequestCount = 0
+    private var sessionRequestsAwaitingACK: [UInt8: Int] = [:]
     private var expectsLocalControl = true
     var onLog: ((String) -> Void)?
     var onFinished: ((String) -> Void)?
@@ -28,6 +30,10 @@ final class SameDeviceProbe {
         self.expectsLocalControl = expectsLocalControl
         let run = generation
         transport.onData = { [weak self] data in self?.receive(data) }
+        if configuration.connectionDiagnostics != nil {
+            transport.onDiagnostic = { [weak self] event in self?.diagnose(event) }
+            diagnose("iAP2 startup address=\(configuration.address) port=\(configuration.port) channel=\(configuration.wifiChannel)")
+        }
         do {
             // Use transport type 2 for a Wi-Fi accessory connection.
             try transport.start(withIdentifier: configuration.deviceID, transportType: 2)
@@ -39,20 +45,30 @@ final class SameDeviceProbe {
                     let syn = IAP2Packet(control: 0x80, sequence: self.sequence, acknowledgement: 0, session: 0,
                         payload: Data([1, 5, 8, 0, 7, 0xd0, 0, 0xfa, 3, 3, 1, 0, 1]))
                     try self.transport.send(syn.encoded())
-                } catch { self.finish(CWL("本机传输写入失败：{1}", [String(describing: error.localizedDescription)])) }
+                } catch {
+                    self.diagnose("iAP2 SYN write failed \(ReceiverConfiguration.ConnectionDiagnostics.error(error))")
+                    self.finish(CWL("本机传输写入失败：{1}", [String(describing: error.localizedDescription)]))
+                }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
                 guard let self, self.active, self.generation == run, !self.requested else { return }
+                self.diagnose("startup timeout linked=\(self.linked) authenticated=\(self.authenticated) identified=\(self.identified) attempts=\(self.sessionRequestCount)")
                 self.finish(CWL("会话启动超时（链路={1}，认证={2}，识别={3}）", [String(describing: self.linked), String(describing: self.authenticated), String(describing: self.identified)]))
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
                 guard let self, self.active, self.generation == run, self.expectsLocalControl, !self.controlConnected else { return }
+                self.diagnose("45s timeout requests=\(self.sessionRequestCount) withoutMatchingACK=\(self.sessionRequestsAwaitingACK.count) tcpReady=false")
+                self.diagnose("interfaces at timeout \(ReceiverConfiguration.interfaceDiagnostics())")
                 self.finish(CWL("未收到 CarPlay 控制连接，请检查 Wi-Fi 名称和密码后重试。兼容信道通常可保持默认值。"))
             }
-        } catch { finish(CWL("本机传输失败：{1}", [String(describing: error.localizedDescription)])) }
+        } catch {
+            diagnose("transport start/presence failed \(ReceiverConfiguration.ConnectionDiagnostics.error(error))")
+            finish(CWL("本机传输失败：{1}", [String(describing: error.localizedDescription)]))
+        }
     }
     func stop() {
         active = false; generation = UUID(); transport.stop(); transport.onData = nil; parser = IAP2Parser()
+        transport.onDiagnostic = nil; sessionRequestCount = 0; sessionRequestsAwaitingACK.removeAll()
         identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
         session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlConnected = false
     }
@@ -61,10 +77,28 @@ final class SameDeviceProbe {
         controlConnected = true
         stage(CWL("CarPlay 控制连接已建立，正在协商会话"))
     }
-    private func requestSession(_ configuration: ReceiverConfiguration) throws {
-        let wifi = try AccessoryMessages.WiFi(ssid: configuration.ssid, password: configuration.password, channel: configuration.wifiChannel)
-        try send(AccessoryMessages.startSession(address: configuration.address, port: configuration.port,
-            deviceID: configuration.deviceID, wifi: wifi))
+    private func requestSession(_ configuration: ReceiverConfiguration, trigger: String) throws {
+        let experiments = configuration.connectionDiagnostics?.experiments ?? []
+        let address = experiments.contains(.loopback) ? "127.0.0.1" : configuration.address
+        let wifi = experiments.contains(.omitWiFi) ? nil : try AccessoryMessages.WiFi(
+            ssid: configuration.ssid, password: configuration.password, channel: configuration.wifiChannel)
+        let request = try AccessoryMessages.startSession(address: address, port: configuration.port,
+            deviceID: configuration.deviceID, wifi: wifi)
+        sessionRequestCount += 1
+        let attempt = sessionRequestCount
+        let seq = sequence &+ 1
+        diagnose("0x4301 attempt=\(attempt) trigger=\(trigger) target=\(address):\(configuration.port) seq=\(seq) ack=\(acknowledgement) session=\(session) tlv=\(AccessoryMessages.sessionParameterLayout(request))")
+        do {
+            try send(request)
+            if configuration.connectionDiagnostics != nil { sessionRequestsAwaitingACK[seq] = attempt }
+            diagnose("0x4301 attempt=\(attempt) seq=\(seq) write=returned")
+        } catch {
+            diagnose("0x4301 attempt=\(attempt) seq=\(seq) write=failed \(ReceiverConfiguration.ConnectionDiagnostics.error(error))")
+            throw error
+        }
+    }
+    private func diagnose(_ event: @autoclosure () -> String) {
+        if let diagnostics = configuration?.connectionDiagnostics { onLog?(diagnostics.line(event())) }
     }
     private func stage(_ message: String) { onLog?(message); onStage?(message) }
     private func finish(_ message: String) { onLog?(message); stop(); onFinished?(message) }
@@ -85,10 +119,15 @@ final class SameDeviceProbe {
                 case .presence: onLog?(CWL("本机 iOS 服务已响应 iAP2 在线探测"))
                 case .packet(let packet):
                     acknowledgement = packet.sequence
+                    if packet.control & 0x40 != 0,
+                       let attempt = sessionRequestsAwaitingACK.removeValue(forKey: packet.acknowledgement) {
+                        diagnose("0x4301 link ACK attempt=\(attempt) ack=\(packet.acknowledgement)")
+                    }
                     if packet.control & 0x20 != 0 { throw ProtocolError.malformed(CWL("iOS 重置了 iAP2 链路")) }
                     if packet.control & 0x80 != 0 {
                         guard packet.payload.count >= 13 else { throw ProtocolError.malformed(CWL("iAP2 SYN 长度不足")) }
                         session = packet.payload[packet.payload.startIndex + 10]
+                        diagnose("iAP2 peer SYN payload=\(packet.payload.count)B selectedSession=\(session) seq=\(packet.sequence) ack=\(packet.acknowledgement)")
                         linked = true; try ack(); stage(CWL("本机 iAP2 链路已连接，正在等待配件认证"))
                         continue
                     }
@@ -109,7 +148,10 @@ final class SameDeviceProbe {
                     }
                 }
             }
-        } catch { finish(CWL("本机配件会话失败：{1}", [String(describing: error.localizedDescription)])) }
+        } catch {
+            diagnose("iAP2 receive/handle failed \(ReceiverConfiguration.ConnectionDiagnostics.error(error))")
+            finish(CWL("本机配件会话失败：{1}", [String(describing: error.localizedDescription)]))
+        }
     }
     private func handle(_ message: IAP2Message) throws {
         guard let identity, let configuration else { return }
@@ -121,14 +163,22 @@ final class SameDeviceProbe {
             guard let challenge = message.parameters.first(where: { $0.id == 0 })?.value else { throw ProtocolError.malformed(CWL("缺少认证挑战")) }
             try send(IAP2Message(id: 0xaa03, parameters: [IAP2Parameter(id: 0, value: identity.sign(challenge: challenge))]))
         case 0xaa04: finish(CWL("iOS 拒绝了配件认证（0xAA04）"))
-        case 0xaa05: authenticated = true; stage(CWL("iOS 已接受配件认证"))
+        case 0xaa05:
+            authenticated = true
+            diagnose("0xAA05 accessory authentication accepted")
+            stage(CWL("iOS 已接受配件认证"))
         case 0x1d00: try send(AccessoryMessages.identification(name: configuration.name, deviceID: configuration.deviceID))
-        case 0x1d02: identified = true; stage(CWL("iOS 已接受配件识别，正在等待 CarPlay 可用通知"))
+        case 0x1d02:
+            identified = true
+            diagnose("0x1D02 accessory identification accepted")
+            stage(CWL("iOS 已接受配件识别，正在等待 CarPlay 可用通知"))
         case 0x1d03:
-            let rejected = message.parameters.map { String(format: "%04X:%@", $0.id, $0.value.prefix(32).map { String(format: "%02X", $0) }.joined()) }.joined(separator: ",")
+            let rejected = message.parameters.map { String(format: "%04X:%dB", $0.id, $0.value.count) }.joined(separator: ",")
             finish(CWL("iOS 拒绝了配件识别（0x1D03）：{1}", [String(describing: rejected)]))
         case 0x4300:
             guard authenticated, identified else { throw ProtocolError.malformed(CWL("认证或识别完成前收到 CarPlay 可用通知")) }
+            diagnose("0x4300 seq=\(lastPayloadSequence ?? 0) session=\(session) tlv=\(AccessoryMessages.sessionParameterLayout(message))")
+            if !requested { diagnose("interfaces at 0x4300 \(ReceiverConfiguration.interfaceDiagnostics())") }
             for group in message.parameters {
                 let nested = try IAP2Parameter.parse(group.value)
                 if let value = nested.first(where: { $0.id == 0 })?.value.first {
@@ -136,13 +186,13 @@ final class SameDeviceProbe {
                 }
             }
             if controlConnected || (!expectsLocalControl && requested) { return }
-            try requestSession(configuration)
+            try requestSession(configuration, trigger: requested ? "repeated-0x4300" : "first-0x4300")
             if !requested && expectsLocalControl {
                 let run = generation
                 for delay in [3.0, 6.0, 9.0] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                         guard let self, self.active, self.generation == run, !self.controlConnected else { return }
-                        do { try self.requestSession(configuration) }
+                        do { try self.requestSession(configuration, trigger: "retry-\(Int(delay))s") }
                         catch { self.finish(CWL("会话重试失败：{1}", [String(describing: error)])) }
                     }
                 }

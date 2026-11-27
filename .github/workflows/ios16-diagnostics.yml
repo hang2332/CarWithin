@@ -1,0 +1,39 @@
+name: Build CarWithin iOS 16 diagnostics IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ios16-carplay-diagnostics]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Check build tools and project
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 Tools/generate_project.py
+          python3 Tools/verify_legacy62.py
+      - name: Run core protocol tests
+        run: swift test -c release
+      - name: Install ldid
+        run: brew install ldid
+      - name: Build, sign and verify IPA
+        run: bash Tools/build_ios16_diagnostics.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: CarWithin-1.0.5-ios16-diagnostics-TrollStore
+          path: |
+            build/ios16-diagnostics/CarWithin-1.0.5-ios16-diagnostics-TrollStore.ipa
+            build/ios16-diagnostics/SHA256SUMS
+          if-no-files-found: error

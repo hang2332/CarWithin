@@ -46,4 +46,19 @@ final class AccessoryMessagesTests: XCTestCase {
         }
         XCTAssertThrowsError(try AccessoryMessages.identification(name: "Test", deviceID: "bad"))
     }
+
+    func testSessionDiagnosticLayoutDoesNotRevealCredentials() throws {
+        func layout(password: String) throws -> String {
+            let wifi = try AccessoryMessages.WiFi(ssid: "PrivateNetwork", password: password)
+            let request = try AccessoryMessages.startSession(address: "10.0.2.126", port: 7000,
+                deviceID: "02:03:04:05:06:07", wifi: wifi)
+            return AccessoryMessages.sessionParameterLayout(request)
+        }
+        let output = try layout(password: "test-passphrase")
+        XCTAssertEqual(output, try layout(password: "different-length-password"))
+        XCTAssertFalse(output.contains("test-passphrase"))
+        XCTAssertFalse(output.contains("PrivateNetwork"))
+        XCTAssertTrue(output.contains("0x0001{0x0000:redacted,0x0001:redacted,0x0002:1B"))
+        XCTAssertTrue(output.contains("0x0002:4B"))
+    }
 }

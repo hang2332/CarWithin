@@ -9,7 +9,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import Security
 
-final class ReceiverViewController: UIViewController, CLLocationManagerDelegate {
+final class ReceiverViewController: UIViewController, CLLocationManagerDelegate, UIDocumentPickerDelegate {
     private let receiver = NativeReceiver()
     private let antBMS = ANTBMSController()
     private let bluetooth = BLEBootstrap()
@@ -1601,6 +1601,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: soundOutput != .phone,
                 videoOutputPort: outputPort, secureVideoOutputPort: httpsPort,
                 deviceID: ReceiverConfiguration.persistentDeviceID())
+            typealias Experiment = ReceiverConfiguration.ConnectionDiagnostics.Experiment
+            let operatingSystem = ProcessInfo.processInfo
+            let canRunExperiments = operatingSystem.operatingSystemVersion.majorVersion == 16 && outputMode == .browser
+            let experiments = canRunExperiments
+                ? Set(Experiment.allCases.filter { UserDefaults.standard.bool(forKey: $0.defaultsKey) }) : []
+            let diagnostics = ReceiverConfiguration.ConnectionDiagnostics(experiments: experiments)
+            config.connectionDiagnostics = diagnostics
             if !restartingAutomatically { autoRestarts = 0; lightLevel = 0; reportedScreen = nil; primaryViewer = nil }
             configureDisplay(&config)
             do { try config.validate() } catch {
@@ -1623,10 +1630,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             UIApplication.shared.isIdleTimerDisabled = true
             let startupID = UUID()
             localStartupID = startupID
+            let enabled = experiments.map(\.rawValue).sorted().joined(separator: ",")
+            let wifiDetection = canDetectWiFiName ? "enabled" : "disabled"
+            let locationStatus = locationManager.authorizationStatus.rawValue
+            log(diagnostics.line("startup os=\(operatingSystem.operatingSystemVersionString) output=\(outputMode.selectedTitle) target=\(address):\(config.port) experiments=\(enabled.isEmpty ? "none" : enabled) wifiNameDetection=\(wifiDetection) locationStatus=\(locationStatus)"))
+            log(diagnostics.line("interfaces at startup \(ReceiverConfiguration.interfaceDiagnostics())"))
             receiver.onListening = { [weak self] port in
                 guard let self, self.running, self.localStartupID == startupID else { return }
                 var live = config; live.port = port
-                self.controlBrowser.start()
+                self.controlBrowser.start(diagnostics: diagnostics)
                 self.sameDevice.start(configuration: live, identity: identity)
             }
             prepareExternalOutput(configuration: config)
@@ -3149,6 +3161,20 @@ extension ReceiverViewController {
                 self.testSameDeviceTransport()
             }
         ])]
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 16 {
+            typealias Experiment = ReceiverConfiguration.ConnectionDiagnostics.Experiment
+            let rows: [SettingsRow] = Experiment.allCases.map { experiment in
+                let toggle = UISwitch()
+                toggle.isOn = UserDefaults.standard.bool(forKey: experiment.defaultsKey)
+                toggle.addAction(UIAction { [weak toggle] _ in
+                    guard let toggle else { return }
+                    UserDefaults.standard.set(toggle.isOn, forKey: experiment.defaultsKey)
+                }, for: .valueChanged)
+                return .control(experiment.title, toggle)
+            }
+            sections.append(SettingsSection(CWL("iOS 16 兼容性测试"),
+                footer: CWL("仅用于本机 CarPlay 的浏览器输出模式。建议先全部关闭建立对照，再逐项启用。下次启动时生效。"), rows))
+        }
         if UIDevice.current.userInterfaceIdiom == .pad {
             sections.append(SettingsSection(CWL("iPad 模式"), footer: CWL("接收其他 iPhone 的 CarPlay，或把这台设备的 CarPlay 投送到另一台 iPad。"), [.view(modeControl)]))
             if modeControl.selectedSegmentIndex == 0 {
@@ -3169,8 +3195,33 @@ extension ReceiverViewController {
             .page(CWL("日志"), icon: ("doc.text.fill", .systemGray)) { [unowned self] in self.logPage() },
             .info(CWL("浏览器页面"), BrowserReceiverPage.version),
             .info(CWL("设备"), "\(model) · iOS \(UIDevice.current.systemVersion)"),
-            .info(CWL("MFi 身份"), identity != nil ? CWL("已载入") : CWL("未载入"))
+            .info(CWL("MFi 身份"), identity != nil ? CWL("已载入") : CWL("未载入")),
+            .action(CWL("临时载入本机测试身份"), icon: ("key.fill", .systemGray)) { [unowned self] in
+                guard !self.running, !self.waitingForNetwork else {
+                    self.alert(CWL("临时载入本机测试身份"), CWL("请先停止 CarPlay。"))
+                    return
+                }
+                let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+                picker.delegate = self
+                (self.settingsNavigation ?? self).present(picker, animated: true)
+            }
         ])
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard !running, !waitingForNetwork, let folder = urls.first else { return }
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        do {
+            identity = try AccessoryIdentityStore.loadFromDirectory(folder)
+            startButton.isEnabled = true
+            statusLabel.text = CWL("可以开始连接")
+            (settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+            alert(CWL("MFi 身份"), CWL("测试身份已载入，仅在本次 App 运行期间有效。"))
+        } catch {
+            log("Test identity load failed \(ReceiverConfiguration.ConnectionDiagnostics.error(error))")
+            alert(CWL("MFi 身份"), CWL("无法载入测试身份。请选择包含 certificate.p7b、leaf.cer 和 private.x963 的本机文件夹。"))
+        }
     }
 
     private func diagnosticsPage() -> SettingsPageController {

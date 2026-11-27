@@ -20,6 +20,15 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
     return [object respondsToSelector:selector] &&
            [object methodSignatureForSelector:selector].numberOfArguments == arguments + 2;
 }
+static NSString *MethodABI(id object, NSString *name) {
+    NSMethodSignature *signature = [object methodSignatureForSelector:NSSelectorFromString(name)];
+    if (!signature) return @"missing";
+    NSMutableArray<NSString *> *arguments = [NSMutableArray array];
+    for (NSUInteger index = 2; index < signature.numberOfArguments; index++) {
+        [arguments addObject:[NSString stringWithUTF8String:[signature getArgumentTypeAtIndex:index]]];
+    }
+    return [NSString stringWithFormat:@"%s(%@)", signature.methodReturnType, [arguments componentsJoinedByString:@","]];
+}
 - (BOOL)startWithIdentifier:(NSString *)identifier transportType:(NSUInteger)transportType error:(NSError **)error {
     [self stop];
     if (transportType != 2 && transportType != 8) return Failed(error, @"不支持的本机传输类型。");
@@ -37,6 +46,11 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
         self.client = ((id (*)(id, SEL))objc_msgSend)(cls, NSSelectorFromString(@"sharedClient"));
         NSString *create = @"createConnectionWithType:andIdentifier:";
         NSString *endpoint = @"createEndpointWithTransportType:andProtocol:andIdentifier:andDataOutHandler:forConnectionWithUUID:publishConnection:";
+        if (self.onDiagnostic) {
+            self.onDiagnostic([NSString stringWithFormat:@"CoreAccessories ABI connection=%@ endpoint=%@ write=%@",
+                MethodABI(self.client, create), MethodABI(self.client, endpoint),
+                MethodABI(self.client, @"processIncomingData:forEndpointWithUUID:")]);
+        }
         if (!HasMethod(self.client, create, 2) || !HasMethod(self.client, endpoint, 6) ||
             !HasMethod(self.client, @"processIncomingData:forEndpointWithUUID:", 2) ||
             !HasMethod(self.client, @"destroyEndpointWithUUID:", 1) ||
@@ -45,8 +59,16 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
             return Failed(error, @"CoreAccessories transport methods are unavailable or have changed.");
         }
         // Try connection type 2, then 1; the Wi-Fi endpoint uses transport type 2.
+        NSUInteger connectionType = 2;
         id connection = ((id (*)(id, SEL, NSUInteger, id))objc_msgSend)(self.client, NSSelectorFromString(create), 2, identifier);
-        if (!connection) connection = ((id (*)(id, SEL, NSUInteger, id))objc_msgSend)(self.client, NSSelectorFromString(create), 1, identifier);
+        if (!connection) {
+            connectionType = 1;
+            connection = ((id (*)(id, SEL, NSUInteger, id))objc_msgSend)(self.client, NSSelectorFromString(create), 1, identifier);
+        }
+        if (self.onDiagnostic) {
+            self.onDiagnostic([NSString stringWithFormat:@"CoreAccessories connection type=%lu accepted=%d",
+                (unsigned long)connectionType, [connection isKindOfClass:NSString.class]]);
+        }
         if (![connection isKindOfClass:NSString.class]) {
             [self stop];
             return Failed(error, @"CoreAccessories refused the connection. This signed app may lack access to the private transport.");
@@ -66,6 +88,10 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
         };
         id result = ((id (*)(id, SEL, NSUInteger, NSUInteger, id, id, id, BOOL))objc_msgSend)(
             self.client, NSSelectorFromString(endpoint), transportType, 4, nil, handler, self.connection, YES);
+        if (self.onDiagnostic) {
+            self.onDiagnostic([NSString stringWithFormat:@"CoreAccessories endpoint transport=%lu protocol=4 publish=1 accepted=%d",
+                (unsigned long)transportType, [result isKindOfClass:NSString.class]]);
+        }
         if (![result isKindOfClass:NSString.class]) {
             [self stop];
             return Failed(error, @"CoreAccessories refused to publish an iAP2 endpoint.");
